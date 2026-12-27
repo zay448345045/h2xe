@@ -1,0 +1,107 @@
+name: Extract Halo 2 game data (private)
+
+# Personal research only, in a PRIVATE repository. Downloads the disc-image
+# splits from the archive Release, joins and extracts them, pulls the game data
+# (default.xbe + maps + bink + ...) with the port's own tools/xiso_extract.py,
+# repacks into 1900 MB volumes, and uploads them to this private repo's Releases.
+# Disk is freed between stages so a ~4.4 GB source fits on the runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: 'Source repo (owner/repo)'
+        default: 'zay448345045/gal-kr2-mobile-backup'
+      source_tag:
+        description: 'Source release tag'
+        default: 'harvest-20261105_143105-idx0'
+      tools_repo:
+        description: 'Repo holding tools/xiso_extract.py'
+        default: 'https://atomgit.com/aztcd/halo2-android-debug.git'
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space (freedisk)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Show free disk
+        run: df -h /
+
+      - name: Install 7-Zip, Python and git
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full python3 git curl jq
+
+      - name: Download source disc-image splits (public release)
+        env:
+          SRC: ${{ inputs.source_repo }}
+          TAG: ${{ inputs.source_tag }}
+        run: |
+          mkdir -p work
+          api="https://api.github.com/repos/${SRC}/releases/tags/${TAG}"
+          curl -fsSL "$api" | jq -r '.assets[].browser_download_url' | grep -E '\.7z\.' > urls.txt
+          echo "=== assets to download ==="; cat urls.txt
+          while read -r u; do
+            echo "downloading $u"
+            curl -fL --retry 3 -O --output-dir work "$u"
+          done < urls.txt
+          ls -lh work
+
+      - name: Join splits and extract the ISO
+        run: |
+          cd work
+          first=$(ls *.7z.001 | head -n1)
+          7z x -y "$first" > /dev/null
+          ls -lh
+          test -n "$(ls *.iso 2>/dev/null)" || { echo "no ISO extracted"; exit 1; }
+
+      - name: Remove splits (free space)
+        run: |
+          rm -f work/*.7z.* urls.txt
+          df -h /
+
+      - name: Get the extraction tool
+        run: git clone --depth 1 "${{ inputs.tools_repo }}" halo2
+
+      - name: Extract game data (default.xbe + maps + bink + ...)
+        run: |
+          iso=$(ls work/*.iso | head -n1)
+          python3 halo2/tools/xiso_extract.py "$iso" out
+          echo "=== extracted top level ==="; ls -la out | head
+          du -sh out
+
+      - name: Remove the ISO (free space)
+        run: |
+          rm -f work/*.iso
+          df -h /
+
+      - name: Repack into 1900 MB volumes
+        run: |
+          7z a -v1900m halo2data.7z ./out > /dev/null
+          ls -lh halo2data.7z.*
+          df -h /
+
+      - name: Remove extracted data (free space)
+        run: rm -rf out work halo2
+
+      - name: Upload volumes to this private repo's release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: extract-${{ github.run_number }}
+          name: Halo 2 extracted data ${{ github.run_number }}
+          files: halo2data.7z.*
+          token: ${{ secrets.GITHUB_TOKEN }}
